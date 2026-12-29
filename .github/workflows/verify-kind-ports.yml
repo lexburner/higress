@@ -1,0 +1,89 @@
+name: Verify Kind ports
+on:
+  push:
+    branches: [test/kind-ports-5631]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Exercise the conflicting port and both gateway hostPorts
+        shell: bash
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/ports-kubeconfig"
+          make tools/bin/kind-gateway-api
+          export KIND=tools/bin/kind-gateway-api
+          export KIND_NODE_TAG='v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a'
+          "$KIND" version
+          trap '"$KIND" delete cluster --name higress; docker rm -f port-holder || true' EXIT
+          docker pull "kindest/node:$KIND_NODE_TAG"
+          docker pull nginx:1.28-alpine
+          if ! ss -Hlt 'sport = :443' | grep -q .; then
+            docker run -d --name port-holder -p 127.0.0.1:443:80 nginx:1.28-alpine
+          fi
+          git show 6bfed3cca17398308f2ffda19337a876aa5520af:tools/hack/create-cluster.sh >"$RUNNER_TEMP/before.sh"
+          if bash "$RUNNER_TEMP/before.sh" >"$RUNNER_TEMP/before.log" 2>&1; then
+            echo 'Baseline unexpectedly succeeded'; exit 1
+          fi
+          grep -Ei '443.*(already in use|already allocated|bind:)|bind.*443' "$RUNNER_TEMP/before.log"
+          "$KIND" delete cluster --name higress
+          make create-gateway-api-cluster
+          kubectl wait --for=condition=Ready nodes --all --timeout=120s
+          kubectl get nodes
+          ! grep -q extraPortMappings tools/hack/cluster.conf || exit 1
+          grep /opt/plugins tools/hack/cluster.conf
+          "$KIND" load docker-image nginx:1.28-alpine --name higress
+          cd "$RUNNER_TEMP"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout site.key -out site.crt -subj '/CN=ci.example.test' -addext 'subjectAltName=DNS:ci.example.test' 2>/dev/null
+          kubectl create secret tls test-cert --cert=site.crt --key=site.key
+          cat >default.conf <<'EOF'
+          server {
+            listen 80;
+            listen 443 ssl;
+            ssl_certificate /tls/tls.crt;
+            ssl_certificate_key /tls/tls.key;
+            return 200 "$scheme $host $ssl_server_name";
+          }
+          EOF
+          kubectl create configmap test-site --from-file=default.conf
+          kubectl create -f - <<'EOF'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: site
+          spec:
+            automountServiceAccountToken: false
+            containers:
+            - name: nginx
+              image: nginx:1.28-alpine
+              imagePullPolicy: Never
+              ports:
+              - {containerPort: 80, hostPort: 80}
+              - {containerPort: 443, hostPort: 443}
+              volumeMounts:
+              - {name: tls, mountPath: /tls, readOnly: true}
+              - {name: site, mountPath: /etc/nginx/conf.d, readOnly: true}
+            volumes:
+            - name: tls
+              secret: {secretName: test-cert}
+            - name: site
+              configMap: {name: test-site}
+          EOF
+          kubectl wait pod/site --for=condition=Ready --timeout=90s
+          cd "$GITHUB_WORKSPACE"
+          printf '%s\n' 'include Makefile.core.mk' 'show-address:' $'\t@echo $(E2E_GATEWAY_ADDRESS)' >"$RUNNER_TEMP/address.mk"
+          ip=$(make -s -f "$RUNNER_TEMP/address.mk" show-address | tail -1)
+          test -n "$ip" && test "$ip" != localhost
+          for target in run-higress-e2e-test run-higress-e2e-test-wasmplugin; do
+            make -n "$target" | grep -- --gateway-address
+          done
+          curl --retry 5 --retry-connrefused --noproxy '*' -fsS --resolve "ci.example.test:80:$ip" http://ci.example.test/ | grep 'http ci.example.test'
+          curl --retry 5 --retry-connrefused --noproxy '*' -fsS --cacert "$RUNNER_TEMP/site.crt" --resolve "ci.example.test:443:$ip" https://ci.example.test/ | grep 'https ci.example.test ci.example.test'
+          echo 'Kind node ports passed'
